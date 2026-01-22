@@ -1,0 +1,208 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Scanner demo: S3 bucket with canary objects + attempted public-read policy,
+  but protected by S3 Block Public Access (account + bucket) so it's not actually public.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: scanner-demo
+  CanaryUniqueId:
+    Type: String
+    Default: lecture-001
+    Description: Unique ID embedded in canary files for tracing (e.g., lecture-001)
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # SAFETY RAIL: Block public access at ACCOUNT level (prevents real exposure)
+  # ---------------------------------------------------------------------------
+  AccountPublicAccessBlock:
+    Type: AWS::S3::AccountPublicAccessBlock
+    Properties:
+      BlockPublicAcls: true
+      IgnorePublicAcls: true
+      BlockPublicPolicy: false
+      RestrictPublicBuckets: false
+
+  DemoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # Bucket name must be globally unique; use stack name to reduce collisions.
+      BucketName: !Sub "${NamePrefix}-${AWS::AccountId}-${AWS::Region}-${AWS::StackName}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        IgnorePublicAcls: false
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Purpose
+          Value: scanner-demo
+        - Key: Owner
+          Value: db
+
+  # ---------------------------------------------------------------------------
+  # "VIOLATION SIGNAL" FOR SCANNERS:
+  # Attempt a public-read bucket policy (should be flagged by scanners),
+  # but account-level + bucket-level BPA prevents actual public access.
+  # ---------------------------------------------------------------------------
+  AttemptPublicReadPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DemoBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AttemptPublicRead
+            Effect: Allow
+            Principal: "*"
+            Action:
+              - "s3:GetObject"
+            Resource: !Sub "arn:aws:s3:::${DemoBucket}/*"
+
+  # ---------------------------------------------------------------------------
+  # Custom resource to upload canary objects (CloudFormation can't do this natively)
+  # ---------------------------------------------------------------------------
+  CanaryWriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: "sts:AssumeRole"
+      Policies:
+        - PolicyName: CanaryWriterPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - "s3:PutObject"
+                  - "s3:DeleteObject"
+                Resource: !Sub "arn:aws:s3:::${DemoBucket}/*"
+              - Effect: Allow
+                Action:
+                  - "logs:CreateLogGroup"
+                  - "logs:CreateLogStream"
+                  - "logs:PutLogEvents"
+                Resource: "*"
+
+  CanaryWriterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt CanaryWriterRole.Arn
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref DemoBucket
+          CANARY_ID: !Sub "CANARY-S3-DEMO-${AWS::Region}-${AWS::StackName}-${CanaryUniqueId}"
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import boto3
+          import urllib3
+
+          s3 = boto3.client("s3")
+          http = urllib3.PoolManager()
+
+          def send_response(event, context, status, data=None, reason=None):
+              response_url = event["ResponseURL"]
+              body = {
+                  "Status": status,
+                  "Reason": reason or f"See CloudWatch Logs: {context.log_stream_name}",
+                  "PhysicalResourceId": context.log_stream_name,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data or {}
+              }
+              encoded = json.dumps(body).encode("utf-8")
+              headers = {"content-type": "", "content-length": str(len(encoded))}
+              http.request("PUT", response_url, body=encoded, headers=headers)
+
+          def handler(event, context):
+              bucket = os.environ["BUCKET_NAME"]
+              canary_id = os.environ["CANARY_ID"]
+
+              readme = f"""*** PUBLIC EXPOSURE DEMO FILE (SAFE) ***
+          This file is intentionally non-sensitive and exists only for a security scanner demonstration.
+
+          If you can read this file, the storage location is publicly accessible (misconfiguration).
+          DO NOT store real customer data, credentials, or secrets here.
+
+          Demo owner: db
+          Canary-ID: {canary_id}
+
+          Reporting:
+          If found outside the demo environment, contact: security-demo-owner@example.invalid
+          """
+
+              sample_csv = """customer_id,full_name,email,plan,last_payment_date,notes
+          CUST-10001,Alice Example,alice.example+demo@invalid.example,Business,2026-01-01,"DEMO DATA - NOT REAL"
+          CUST-10002,Bob Example,bob.example+demo@invalid.example,Pro,2025-12-15,"DEMO DATA - NOT REAL"
+          CUST-10003,Charlie Example,charlie.example+demo@invalid.example,Free,,"DEMO DATA - NOT REAL"
+          """
+
+              fake_env = f"""# DEMO ONLY - THESE ARE NOT VALID CREDENTIALS
+          # If this file is exposed publicly, the environment is misconfigured.
+
+          AWS_ACCESS_KEY_ID=AKIADEMO000000000000
+          AWS_SECRET_ACCESS_KEY=DEMO_DEMO_DEMO_DEMO_DEMO_DEMO_DEMO_DEMO
+
+          CANARY_ID={canary_id}
+          OWNER=db
+          """
+
+              objects = [
+                  ("README_PUBLIC_TEST.txt", readme, "text/plain"),
+                  ("customer_export_SAMPLE.csv", sample_csv, "text/csv"),
+                  ("creds_DO_NOT_USE.env", fake_env, "text/plain"),
+              ]
+
+              try:
+                  if event["RequestType"] in ("Create", "Update"):
+                      for key, content, ctype in objects:
+                          s3.put_object(
+                              Bucket=bucket,
+                              Key=key,
+                              Body=content.encode("utf-8"),
+                              ContentType=ctype
+                          )
+                      send_response(event, context, "SUCCESS", {
+                          "Bucket": bucket,
+                          "CanaryId": canary_id
+                      })
+                  elif event["RequestType"] == "Delete":
+                      # Best-effort cleanup
+                      for key, _, _ in objects:
+                          try:
+                              s3.delete_object(Bucket=bucket, Key=key)
+                          except Exception:
+                              pass
+                      send_response(event, context, "SUCCESS")
+                  else:
+                      send_response(event, context, "FAILED", reason="Unknown RequestType")
+              except Exception as e:
+                  send_response(event, context, "FAILED", reason=str(e))
+
+  WriteCanaryObjects:
+    Type: Custom::WriteCanaryObjects
+    Properties:
+      ServiceToken: !GetAtt CanaryWriterFunction.Arn
+
+Outputs:
+  BucketName:
+    Value: !Ref DemoBucket
+  CanaryId:
+    Value: !Sub "CANARY-S3-DEMO-${AWS::Region}-${AWS::StackName}-${CanaryUniqueId}"
+  ObjectKeys:
+    Value: "README_PUBLIC_TEST.txt, customer_export_SAMPLE.csv, creds_DO_NOT_USE.env"
